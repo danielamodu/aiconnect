@@ -175,3 +175,152 @@ test('the OpenAI SDK fails on attempt 1 with BadRequestError instead of retrying
   );
   assert.equal(attempts, 1);
 });
+
+test('a request aborted while reading a streamed body rejects at once and cancels it', async () => {
+  let connects = 0;
+  let cancelled = false;
+  let cancelReason: unknown;
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const walletFetch = createWalletFetch(async () => {
+    connects += 1;
+    throw new Error('should not connect');
+  });
+  const abort = new AbortController();
+  const reason = new Error('stopped while reading body');
+  const body = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      controller = streamController;
+    },
+    cancel(why) {
+      cancelled = true;
+      cancelReason = why;
+    },
+  });
+  const asked = walletFetch(CHAT_URL, { method: 'POST', body, signal: abort.signal });
+  await settle();
+  abort.abort(reason);
+  const outcome = await Promise.race([
+    asked.then(
+      () => 'resolved',
+      (error: unknown) => (error === reason ? 'aborted' : `unexpected: ${String(error)}`),
+    ),
+    new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 100)),
+  ]);
+  if (!cancelled) {
+    controller.enqueue(new TextEncoder().encode('{"model":"x","messages":[{"role":"user","content":"Hi"}]}'));
+    controller.close();
+  }
+  await asked.catch(() => {});
+  assert.equal(outcome, 'aborted');
+  assert.equal(cancelled, true);
+  assert.equal(cancelReason, reason);
+  assert.equal(connects, 0);
+});
+
+test('a Request aborted mid-stream cancels the body with the signal reason without connecting', async () => {
+  let connects = 0;
+  let cancelled = false;
+  let cancelReason: unknown;
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const walletFetch = createWalletFetch(async () => {
+    connects += 1;
+    throw new Error('should not connect');
+  });
+  const abort = new AbortController();
+  const reason = new Error('stopped mid-stream');
+  const body = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      controller = streamController;
+      controller.enqueue(new TextEncoder().encode('{"model":"x","messages":'));
+    },
+    cancel(why) {
+      cancelled = true;
+      cancelReason = why;
+    },
+  });
+  const request = new Request(CHAT_URL, {
+    method: 'POST', body, signal: abort.signal, duplex: 'half',
+  } as RequestInit);
+  const asked = walletFetch(request);
+  await settle();
+  abort.abort(reason);
+  const outcome = await Promise.race([
+    asked.then(
+      () => 'resolved',
+      (error: unknown) => (error === reason ? 'aborted' : `unexpected: ${String(error)}`),
+    ),
+    new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 100)),
+  ]);
+  if (!cancelled) {
+    controller.close();
+  }
+  await asked.catch(() => {});
+  assert.equal(outcome, 'aborted');
+  assert.equal(cancelled, true);
+  assert.equal(cancelReason, reason);
+  assert.equal(connects, 0);
+});
+
+test('an already-aborted request with a streamed body cancels the body without connecting', async () => {
+  let connects = 0;
+  let cancelled = false;
+  let cancelReason: unknown;
+  const walletFetch = createWalletFetch(async () => {
+    connects += 1;
+    throw new Error('should not connect');
+  });
+  const abort = new AbortController();
+  const reason = new Error('already stopped');
+  abort.abort(reason);
+  const body = new ReadableStream<Uint8Array>({
+    cancel(why) {
+      cancelled = true;
+      cancelReason = why;
+    },
+  });
+  await assert.rejects(
+    walletFetch(CHAT_URL, { method: 'POST', body, signal: abort.signal }),
+    (error) => error === reason,
+  );
+  assert.equal(cancelled, true);
+  assert.equal(cancelReason, reason);
+  assert.equal(connects, 0);
+});
+
+test('a streamed body split across chunks, including a multi-byte UTF-8 character, connects normally', async () => {
+  const wallet = approvingWallet();
+  const full = new TextEncoder().encode('{"model":"x","messages":[{"role":"user","content":"Hi 👋"}]}');
+  const split = full.length - 4;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(full.subarray(0, split));
+      controller.enqueue(full.subarray(split));
+      controller.close();
+    },
+  });
+  const asked = wallet.fetch(CHAT_URL, { method: 'POST', body });
+  await settle();
+  wallet.approve();
+  const response = await asked;
+  assert.equal(response.status, 200);
+  assert.equal(wallet.chats.length, 1);
+  assert.equal(wallet.chats[0].messages[0].content, 'Hi 👋');
+});
+
+test('a streamed body that errors without an abort returns 400 without connecting', async () => {
+  let connects = 0;
+  const walletFetch = createWalletFetch(async () => {
+    connects += 1;
+    throw new Error('should not connect');
+  });
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error('stream broke'));
+    },
+  });
+  const response = await walletFetch(CHAT_URL, { method: 'POST', body });
+  assert.equal(response.status, 400);
+  const payload = await response.json() as { error: { message: string } };
+  assert.equal(payload.error.message, 'The request body is not JSON');
+  assert.equal(connects, 0);
+});

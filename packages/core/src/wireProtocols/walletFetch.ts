@@ -89,13 +89,49 @@ function asRequest(input: RequestInfo | URL, init?: RequestInit): Request {
   return new Request(input, streamed ? { ...init, duplex: 'half' } as RequestInit : init);
 }
 
+// Reads a request body as UTF-8 text, cancelling the stream and rejecting at once when the signal aborts.
+async function readBodyText(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<string> {
+  const reader = body.getReader();
+  const cancel = () => {
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await untilStopped(reader.read(), signal);
+      if (done) {
+        break;
+      }
+      chunks.push(value);
+      length += value.byteLength;
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 // Every protocol's body is a JSON object. Any other JSON value, such as null, a list or a text, is refused here,
 // where a reader would throw a TypeError on it or send the wallet an empty request.
 async function jsonBody(request: Request): Promise<Record<string, unknown>> {
   let parsed: unknown;
   try {
-    parsed = await request.json();
+    const raw = request.body ? await readBodyText(request.body, request.signal) : '';
+    request.signal.throwIfAborted();
+    parsed = JSON.parse(raw);
   } catch {
+    if (request.signal.aborted) {
+      throw request.signal.reason;
+    }
     throw new WalletRequestError('The request body is not JSON', 400);
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
@@ -141,7 +177,10 @@ export function createWalletFetch(connected: () => Promise<ConnectedState>): Wal
   const protocols = routes();
   return async (input, init) => {
     const request = asRequest(input, init);
-    request.signal.throwIfAborted();
+    if (request.signal.aborted) {
+      void request.body?.cancel(request.signal.reason).catch(() => {});
+      throw request.signal.reason;
+    }
     const url = new URL(request.url);
     const protocol = protocolFor(protocols, request, url);
     if (!protocol) {
@@ -149,6 +188,7 @@ export function createWalletFetch(connected: () => Promise<ConnectedState>): Wal
     }
     try {
       const wire = protocol.read(await jsonBody(request), url);
+      request.signal.throwIfAborted();
       // The site connects once the visitor approves it in the wallet, which may never happen: a request the SDK
       // stops meanwhile rejects at once with the signal's reason.
       const state = await untilStopped(connected(), request.signal);
