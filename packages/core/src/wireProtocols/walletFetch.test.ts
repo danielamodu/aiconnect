@@ -324,3 +324,30 @@ test('a streamed body that errors without an abort returns 400 without connectin
   assert.equal(payload.error.message, 'The request body is not JSON');
   assert.equal(connects, 0);
 });
+
+test('a browser without Request.body reads JSON via request.text() and returns 400 for an empty body', async (t) => {
+  const descriptor = Object.getOwnPropertyDescriptor(Request.prototype, 'body');
+  Object.defineProperty(Request.prototype, 'body', { configurable: true, get: () => undefined });
+  t.after(() => {
+    if (descriptor) {
+      Object.defineProperty(Request.prototype, 'body', descriptor);
+    }
+  });
+  const wallet = approvingWallet();
+  const asked = wallet.fetch(CHAT_URL, {
+    method: 'POST',
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'Hi' }] }),
+  });
+  await settle();
+  wallet.approve();
+  const response = await asked;
+  assert.equal(response.status, 200);
+  assert.equal(wallet.chats.length, 1);
+  assert.equal(wallet.chats[0].messages[0].content, 'Hi');
+
+  const empty = await wallet.fetch(CHAT_URL, { method: 'POST' });
+  assert.equal(empty.status, 400);
+  const payload = await empty.json() as { error: { message: string } };
+  assert.equal(payload.error.message, 'The request body is not JSON');
+  assert.equal(wallet.chats.length, 1);
+});

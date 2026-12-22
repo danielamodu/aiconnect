@@ -125,7 +125,9 @@ async function readBodyText(body: ReadableStream<Uint8Array>, signal: AbortSigna
 async function jsonBody(request: Request): Promise<Record<string, unknown>> {
   let parsed: unknown;
   try {
-    const raw = request.body ? await readBodyText(request.body, request.signal) : '';
+    const raw = request.body
+      ? await readBodyText(request.body, request.signal)
+      : await untilStopped(request.text(), request.signal);
     request.signal.throwIfAborted();
     parsed = JSON.parse(raw);
   } catch {
